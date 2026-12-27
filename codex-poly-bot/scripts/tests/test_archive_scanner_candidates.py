@@ -30,3 +30,11 @@ def test_no_manifest_for_empty_partial_duplicate_or_corrupt(rows,count,corrupt):
  store=Store(corrupt)
  with pytest.raises(s.ArchiveError):s.archive_rows(rows,count,DAY,store)
  assert not store.manifest()
+
+
+def test_historical_safe_candidate_projection_preserves_only_empty_stock_placeholders():
+ r=row();payload=json.loads(r['source_payload']);payload.update({k:None for k in s.HISTORY_NULL_KEYS});payload['historyBarCount']=0;r['source_payload']=json.dumps(payload);store=Store();m=s.archive_rows([r],1,DAY,store);assert m['row_count']==1
+ payload['latestClose']='42.00';r['source_payload']=json.dumps(payload)
+ with pytest.raises(s.ArchiveError):s.archive_rows([r],1,DAY,Store())
+ payload['latestClose']=None;payload['historyBarCount']=1;r['source_payload']=json.dumps(payload)
+ with pytest.raises(s.ArchiveError):s.archive_rows([r],1,DAY,Store())

@@ -25,6 +25,9 @@ NUMERIC_COLUMNS=('price','liquidity','spread','hours_to_resolution'); JSON_COLUM
 COLUMNS=(*STRING_COLUMNS,'strategy_names',*NUMERIC_COLUMNS,'metrics','source_payload','created_at')
 SCHEMA=[(c,'character varying') for c in STRING_COLUMNS]+[('strategy_names','jsonb')]+[(c,'numeric') for c in NUMERIC_COLUMNS]+[('metrics','jsonb'),('source_payload','jsonb'),('created_at','timestamp with time zone')]
 SOURCE_KEYS=frozenset('id venue market marketId marketSlug price midpoint bestBid bestAsk bidDepth askDepth liquidity spread state pulledAt tokenId outcome category endDate volume active closed dataSource'.split())
+# Historical shared runtime_status_service._safe_candidate_payload emits stock-only placeholders for every venue.
+HISTORY_NULL_KEYS=frozenset('symbol previousClose latestOpen latestHigh latestLow latestClose latestVolume averageVolume historyStart historyEnd'.split())
+SOURCE_KEYS=SOURCE_KEYS | HISTORY_NULL_KEYS | {'historyBarCount'}
 METRIC_KEYS=frozenset('midpoint bestBid bestAsk bidDepth askDepth minSideDepth volume category hoursToResolution targetWalletOverlap targetWallets'.split())
 VIEW=re.compile(r'poly_archive_[0-9a-f]{10}\.scanner_candidates\Z')
 
@@ -56,6 +59,8 @@ def row_digest(row,day):
   m,p=parsed['metrics'],parsed['source_payload']
   if not isinstance(m,dict) or not isinstance(p,dict) or not set(m)<=METRIC_KEYS or not set(p)<=SOURCE_KEYS:raise ValueError
   if p.get('venue')!=VENUE or p.get('dataSource','polymarket_us_market_api')!='polymarket_us_market_api':raise ValueError
+  # Accept only null/zero stock-history placeholders, never actual Alpaca-derived content.
+  if any(p.get(k) is not None for k in HISTORY_NULL_KEYS) or p.get('historyBarCount',0)!=0:raise ValueError
   if m.get('targetWallets',[])!=[] or m.get('targetWalletOverlap',0)!=0:raise ValueError
   for x in [p,{k:v for k,v in m.items() if k!='targetWallets'}]:
    if any(isinstance(v,(dict,list)) or (isinstance(v,str) and len(v.encode())>4096) for v in x.values()):raise ValueError
