@@ -63,3 +63,17 @@ Only independently verified, explicitly selected manifests should be used to bui
 2. Copy and independently validate approved historical partitions. Exercise restoration, compare exact PostgreSQL and archived values, and preserve manifest pointers.
 3. Change analytical consumers to read cold S3 data while operational services retain required history; verify result parity and performance. The existing scanner's direct database stock-bar access must be accounted for.
 4. Only with explicit retention approval and tested recovery, design bounded database pruning and measure freed reusable pages. PostgreSQL's ordinary VACUUM does not reduce allocated RDS storage; a smaller database would require a separate migration. Archive copies alone do not free database space.
+
+## Scanner candidates: restricted copy-only follow-up
+
+If the measured storage ranking identifies `shared.scanner_candidates` as the dominant relation, use `scripts/archive-scanner-candidates.py` for one bounded, complete historical UTC day of **rejected Polymarket US market observations without target-wallet overlap**. This is a separate dataset and is not an archive of all scanner candidates. It excludes accepted candidates, Alpaca market data (its retention/redistribution licence must be reviewed), wallet-associated records, and other venues. The operator must verify source entitlement and that the bucket is the same private account.
+
+From an approved isolated read-only PostgreSQL connection, an operator creates a uniquely named temporary schema `poly_archive_<10 lowercase hex digits>` and a security-barrier view `scanner_candidates` with the exact table columns and filters `environment = 'production'`, `venue = 'polymarket_us'`, `status = 'rejected'`, the selected complete UTC day at least 90 days old, and no target-wallet overlap. Grant only usage on that schema and select on the view to the temporary reader. Do not grant table-wide raw payload access; revoke and drop the temporary view and reader after the run. This is administrative setup, not a source-row mutation.
+
+The exporter validates the exact typed view schema, full column order, every row and exact JSONB text. Payload keys are restricted to the reviewed flattened public market schema and `targetWallets` must be empty. A changed source shape fails closed. It uses an exact same-snapshot window count and ordered read-only cursor, caps the partition at 20,000 rows and each JSON field at 32 KiB, and verifies typed Zstd Parquet read-back, S3 checksum/version and manifest count/digests. A 300-second per-statement bound and 500-row batches limit the maintenance workload; the date predicate is not indexed, so perform this only in a measured maintenance window, never launch automatic catch-up.
+
+```sh
+python scripts/archive-scanner-candidates.py --source-view poly_archive_0123456789.scanner_candidates --date YYYY-MM-DD --bucket codex-poly-bot-production-snapshots-ACCOUNT_ID --expected-owner ACCOUNT_ID --confirm-archive
+```
+
+The manifest's scope and path distinguish this wallet-free rejected subset. No source records are deleted or modified. Before designing retention, inspect downstream joins (including `reasoning_outputs.scanner_candidate_id`, strategy outputs and historical reporting), verify complete archival of all eligible partitions, and move historical consumers to the private archive. Do not alter trading or decision behavior. Postgres table size may include bloat; shrinking physical allocated RDS capacity is a distinct migration.
