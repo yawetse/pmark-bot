@@ -28,3 +28,21 @@ jobs:
         run: python -m pip install pytest "pyarrow>=16,<24"
       - name: Run synthetic display boundary tests
         run: python -m pytest codex-poly-bot/scripts/tests/test_scanner_display_staging_mock.py -q
+
+
+  authenticated-display-stage:
+    name: Isolated authenticated HTTP and browser fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run internal-only synthetic integration
+        run: bash codex-poly-bot/scripts/tests/archive_http_stage/run_isolated_ci.sh
+      - name: Save synthetic screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: synthetic-historical-display-screenshots
+          path: codex-poly-bot/archive-http-stage-screenshots/*.png
+          retention-days: 1
