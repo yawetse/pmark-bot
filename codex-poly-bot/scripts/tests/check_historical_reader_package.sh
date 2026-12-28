@@ -4,7 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 image="historical-reader-package-fixture:local"
 trap 'docker image rm "$image" >/dev/null 2>&1 || true' EXIT
-docker build -t "$image" -f scripts/Dockerfile.historical-reader scripts
+source_sha="${SOURCE_SHA:-$(git rev-parse HEAD)}"
+test "$(git rev-parse HEAD)" = "$source_sha"
+docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$source_sha" -t "$image" -f scripts/Dockerfile.historical-reader scripts
 options=(--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop ALL --security-opt no-new-privileges)
 docker run "${options[@]}" "$image" --help >/dev/null
 # SDK shape/parameter verification using only explicitly synthetic credentials
@@ -43,3 +45,16 @@ print("Packaged real SDK parameter validation passed; isolated network; no provi
 PY
 # Invalid production worker request must fail closed before creating the client.
 echo '{"inventory":{}}' | docker run "${options[@]}" -i --entrypoint python "$image" /reader/historical_archive_worker.py | python3 -c 'import sys,json; x=json.load(sys.stdin); assert x["status"]=="unavailable" and not x["records"]'
+
+# Retain the exact tested generic image, not a registry/deployment. No data,
+# credentials, account-specific configuration or production artifact is added.
+if [[ -n "${READER_ARTIFACT_DIR:-}" ]]; then
+  mkdir -p "$READER_ARTIFACT_DIR"
+  docker save "$image" | gzip -1 > "$READER_ARTIFACT_DIR/reader.tar.gz"
+  (
+    cd "$READER_ARTIFACT_DIR"
+    sha256sum reader.tar.gz > reader.sha256
+    printf '%s\n' "$source_sha" > reader.source-sha
+    docker image inspect "$image" --format '{{.Id}}' > reader.image-id
+  )
+fi
