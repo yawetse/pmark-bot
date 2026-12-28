@@ -1,0 +1,9 @@
+# Historical scanner lookup (offline prototype)
+
+The exact-ID adapter in `scripts/read-scanner-history.py` is not wired into the application. Its input is a trusted inventory of requested candidate IDs and UTC days, with one independently pinned manifest per selected day. The reader verifies all selected archive objects before returning anything, rejects missing IDs, cross-day duplicates and conflicting hot/cold records, and reports the source of each returned record. A caller must not be allowed to select object keys or arbitrary environments.
+
+The prototype projects the existing scanner report columns plus environment and preserves requested ID order, exact decimal strings and UTC timestamps. It excludes raw JSON. It accepts up to 1,000 requested IDs and four selected days, with aggregate 128 MiB fetched and logical byte limits in addition to existing per-run limits. These are offline bounds, not an API latency or memory guarantee.
+
+A future authenticated historical detail endpoint may use the existing pipeline record authorization and scanner-only activity scope to obtain approved IDs. Preserve the existing SQL path for other rows; merge by table and ID, retain original limits and ordering, and report incomplete history explicitly rather than returning an empty success. The projected contract is narrower than raw detail; validate UI field coverage and authorization before integration. Do not route decision or execution queries through this adapter.
+
+For historical reporting, use a separate explicit bounded date-range surface over reviewed partitions with the same projection, source labels and completeness guarantees; apply filters and ordering after deduplication. Do not reinterpret the existing recent-data SQL explorer or implement arbitrary SQL. Production integration requires staging parity, memory and deadline tests, access controls and a separately reviewed rollout. No data migration or retention operation is implemented here.
