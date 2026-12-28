@@ -1,0 +1,47 @@
+name: Offline release candidate images
+
+# Build and package only. No registry, AWS, broker, secret, or service access.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/offline-release-candidate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build candidate without running it
+        env:
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          image="niles-candidate-$COMPONENT:$SOURCE_SHA"
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$SOURCE_SHA" -t "$image" -f "codex-poly-bot/$COMPONENT/Dockerfile" "codex-poly-bot/$COMPONENT"
+          mkdir -p /tmp/niles-candidate
+          docker save "$image" | gzip -1 > "/tmp/niles-candidate/$COMPONENT.tar.gz"
+          cd /tmp/niles-candidate
+          sha256sum "$COMPONENT.tar.gz" > "$COMPONENT.sha256"
+          printf '%s\n' "$SOURCE_SHA" > "$COMPONENT.source-sha"
+          docker image inspect "$image" --format '{{.Id}}' > "$COMPONENT.image-id"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: niles-candidate-${{ matrix.component }}-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: /tmp/niles-candidate/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

@@ -507,7 +507,8 @@ Resources:
       Engine: postgres
       DBName: codexbot
       DBInstanceClass: db.t4g.micro
-      AllocatedStorage: !If [IsProduction, 22, 20]
+      # Reconcile the approved 40 GiB production storage recovery; RDS cannot shrink in place.
+      AllocatedStorage: !If [IsProduction, 40, 20]
       StorageType: gp3
       StorageEncrypted: true
       PubliclyAccessible: false
