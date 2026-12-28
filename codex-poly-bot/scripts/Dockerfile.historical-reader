@@ -1,0 +1,15 @@
+# Independent archive-only service, never consumed by the operational deployment.
+# Build context: codex-poly-bot/scripts
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /reader
+COPY requirements-historical-reader.txt /reader/
+RUN python -m pip install --no-cache-dir -r requirements-historical-reader.txt \
+    && groupadd --gid 10001 reader \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin reader
+COPY historical_archive_service.py historical_archive_worker.py read-scanner-linked-display.py read-scanner-history.py verify-scanner-archive.py archive-scanner-candidates.py archive-history.py /reader/
+USER 10001:10001
+# Explicit, trusted catalog/key/storage arguments are passed by a separate
+# deployment. The listener is loopback only; an authenticated local proxy is
+# required. Do not attach the bot's operational task or execution role.
+ENTRYPOINT ["python", "/reader/historical_archive_service.py"]
