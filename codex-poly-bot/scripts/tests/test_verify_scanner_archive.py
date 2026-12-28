@@ -5,6 +5,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from uuid import UUID
 
 spec = spec_from_file_location("verify_scanner", Path(__file__).resolve().parents[1] / "verify-scanner-archive.py")
@@ -88,6 +89,17 @@ class VerifyScanner(unittest.TestCase):
     def test_reordered_parts(self):
         self.replace_manifest(parts=self.m["parts"][::-1])
         with self.assertRaises(v.ArchiveError): self.run_verify()
+    def test_uncompressed_metadata_budget_and_small_batches(self):
+        with patch.object(v, "MAX_PARQUET_UNCOMPRESSED_BYTES", 1):
+            with self.assertRaisesRegex(v.ArchiveError, "uncompressed byte budget"):
+                self.run_verify()
+        m = v.scanner.archive_rows(self.rows, len(self.rows), DAY, self.store, batch_size=2)
+        pointer = dict(key=m["manifest_key"], version_id=m["manifest_version_id"],
+                       sha256=m["manifest_sha256"])
+        self.assertEqual(len(m["parts"]), 1)
+        with patch.object(v, "DECODE_BATCH_ROWS", 1):
+            self.assertEqual(v.verify_run(pointer, self.store.fetch)[1], self.rows)
+
     def test_logical_digest_mismatch(self):
         self.replace_manifest(logical_rows_sha256="0"*64)
         with self.assertRaises(v.ArchiveError): self.run_verify()

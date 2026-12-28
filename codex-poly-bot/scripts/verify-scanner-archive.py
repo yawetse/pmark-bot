@@ -23,6 +23,8 @@ ArchiveError = scanner.ArchiveError
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAX_MANIFEST = 512 * 1024
 MAX_LOGICAL_BYTES = 128 * 1024 * 1024
+MAX_PARQUET_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+DECODE_BATCH_ROWS = 64
 
 
 def verify_run(pointer: dict, fetch: Callable[[str, str, int], bytes]) -> tuple[dict, list[dict]]:
@@ -59,6 +61,7 @@ def verify_run(pointer: dict, fetch: Callable[[str, str, int], bytes]) -> tuple[
         digest = hashlib.sha256()
         previous = None
         logical_bytes = 0
+        encoded_uncompressed_bytes = 0
         for i, p in enumerate(parts):
             sha, size, n, ver = (p[k] for k in ("object_sha256", "bytes", "rows", "version_id"))
             if not isinstance(sha, str) or not SHA.fullmatch(sha) or type(size) is not int or not 0 < size <= scanner.base.MAX_OBJECT_BYTES or type(n) is not int or not 0 < n <= scanner.MAX_BATCH or not isinstance(ver, str) or not ver or ver == "null":
@@ -72,20 +75,34 @@ def verify_run(pointer: dict, fetch: Callable[[str, str, int], bytes]) -> tuple[
             pf = pq.ParquetFile(pa.BufferReader(payload))
             if not pf.schema_arrow.equals(scanner.schema()) or pf.metadata.num_rows != n or not all(pf.metadata.row_group(g).column(c).compression == "ZSTD" for g in range(pf.metadata.num_row_groups) for c in range(pf.metadata.num_columns)):
                 raise ArchiveError("Part schema/count/compression mismatch")
+            # Check encoded uncompressed sizes before Arrow decoding.
+            # This is not a hard RSS limit; the future hosted reader must
+            # independently enforce process memory and wall-clock ceilings.
+            encoded_uncompressed_bytes += sum(
+                pf.metadata.row_group(g).total_byte_size
+                for g in range(pf.metadata.num_row_groups)
+            )
+            if encoded_uncompressed_bytes > MAX_PARQUET_UNCOMPRESSED_BYTES:
+                raise ArchiveError("Offline Parquet uncompressed byte budget exceeded")
             h = hashlib.sha256()
-            for row in pf.read().to_pylist():
-                b = scanner.row_digest(row, day)
-                logical_bytes += len(b)
-                if logical_bytes > MAX_LOGICAL_BYTES:
-                    raise ArchiveError("Offline logical data exceeds reviewed memory bound")
-                if previous is not None and row["id"] <= previous:
-                    raise ArchiveError("Duplicate or unordered row")
-                previous = row["id"]
-                h.update(b)
-                digest.update(b)
-                rows.append(row)
-                if len(rows) > count:
-                    raise ArchiveError("Manifest row count exceeded")
+            part_rows = 0
+            for batch in pf.iter_batches(batch_size=DECODE_BATCH_ROWS, use_threads=False):
+                for row in batch.to_pylist():
+                    b = scanner.row_digest(row, day)
+                    logical_bytes += len(b)
+                    if logical_bytes > MAX_LOGICAL_BYTES:
+                        raise ArchiveError("Offline logical data exceeds reviewed memory bound")
+                    if previous is not None and row["id"] <= previous:
+                        raise ArchiveError("Duplicate or unordered row")
+                    previous = row["id"]
+                    h.update(b)
+                    digest.update(b)
+                    rows.append(row)
+                    part_rows += 1
+                    if len(rows) > count or part_rows > n:
+                        raise ArchiveError("Manifest row count exceeded")
+            if part_rows != n:
+                raise ArchiveError("Decoded part row count mismatch")
             if h.hexdigest() != p["logical_rows_sha256"]:
                 raise ArchiveError("Part logical digest mismatch")
         if len(rows) != count or digest.hexdigest() != m["logical_rows_sha256"]:

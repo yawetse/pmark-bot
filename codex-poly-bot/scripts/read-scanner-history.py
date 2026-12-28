@@ -33,9 +33,11 @@ def _id(value):
 
 
 def _project(row, source):
-    return {"table": TABLE, "id": row["id"],
-            "record": {k: verify.scanner.base.normalize(row[k]) for k in FIELDS},
-            "source": source}
+    # Match the existing SQL detail serializer on reviewed UTC timestamp and
+    # fixed-scale numeric columns. Archive hashing remains canonical and unchanged.
+    record = {k: verify.scanner.base.normalize(row[k]) for k in FIELDS}
+    record["created_at"] = row["created_at"].astimezone(UTC).isoformat()
+    return {"table": TABLE, "id": row["id"], "record": record, "source": source}
 
 
 def lookup(*, environment: str, record_ids: list[str], selected_days: dict,
