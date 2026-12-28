@@ -1,0 +1,30 @@
+name: Historical display fixture tests
+
+# This check is intentionally separate from deployment workflows. It executes
+# synthetic local fixture tests only, without provider SDKs or cloud access.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/historical-display-fixture-ci.yml'
+      - 'codex-poly-bot/scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  historical-display-fixture:
+    name: Synthetic historical display boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install only fixture test dependencies
+        run: python -m pip install pytest "pyarrow>=16,<24"
+      - name: Run synthetic display boundary tests
+        run: python -m pytest codex-poly-bot/scripts/tests/test_scanner_display_staging_mock.py -q
