@@ -21,8 +21,13 @@ elif mode == "memory":
     except MemoryError:
         sys.exit(42)
     sys.exit(2)
-elif mode != "normal":
+elif mode == "malformed":
+    print("not JSON")
+    sys.exit(0)
+elif mode not in ("normal", "partial", "corrupt"):
     sys.exit(3)
 from test_scanner_linked_display import display, fixture
-args, _ = fixture()
+args, store = fixture(26 if mode == "partial" else 2)
+if mode == "corrupt":
+    store.objects.clear()
 print(json.dumps(display.read_display(**args), allow_nan=False))
