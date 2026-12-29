@@ -48,6 +48,7 @@ from app.services.stock_universe import (
     resolve_alpaca_symbol_universe,
 )
 from app.services.runtime_status_service import RuntimeStatusService
+from app.services.historical_dashboard_read import HistoricalDashboardBoundary, HistoricalDashboardUnavailable
 
 
 LOGGER = logging.getLogger(__name__)
@@ -242,6 +243,8 @@ def build_dashboard_api_services(
 def create_app(
     settings: AppSettings | None = None,
     services: DashboardApiServices | None = None,
+    *,
+    historical_read_boundary: HistoricalDashboardBoundary | None = None,
 ) -> FastAPI:
     """Create the FastAPI backend app with dashboard API routes.
 
@@ -261,6 +264,15 @@ def create_app(
         resolved_services.runtime_status.record_worker_heartbeat(message="backend startup")
     with _startup_stage("observability"):
         configure_observability(app, settings=resolved_settings)
+
+    @app.exception_handler(HistoricalDashboardUnavailable)
+    async def _historical_dashboard_unavailable(request: Request, exc: HistoricalDashboardUnavailable) -> JSONResponse:
+        # Fixed response only; provider exceptions, object keys, IDs and raw rows
+        # must not enter logs or leave the service in a partial success response.
+        return JSONResponse(status_code=503, headers={"Retry-After": "5"}, content={"detail": {
+            "error_code": "historical_dashboard_unavailable",
+            "message": "Historical dashboard data is temporarily unavailable.",
+        }})
 
     @app.exception_handler(PersistenceUnavailableError)
     async def _persistence_unavailable(
@@ -344,7 +356,9 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(build_dashboard_router(resolved_settings, resolved_services))
+    app.include_router(build_dashboard_router(
+        resolved_settings, resolved_services, historical_read_boundary=historical_read_boundary,
+    ))
     return app
 
 

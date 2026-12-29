@@ -1,6 +1,7 @@
 """Staging-only compatibility reader for existing historical dashboard queries.
 
-Not registered in the app or its persistence layer. All inputs are controlled by
+No production provider is registered. In the fixture app this reader is passed
+through the explicit dashboard-only composition boundary. All inputs are controlled by
 an independently scoped read-only adapter; no live DB/S3 client or route is
 provided here. Never connect this to operational scanner/strategy/order paths.
 """
@@ -164,17 +165,3 @@ class HistoricalScannerReadCompat:
             # exception details. Do not convert to the old persistence-unavailable
             # error: current dashboard code would swallow that and omit records.
             raise _unavailable() from None
-
-
-def isolated_dashboard_rows(original_rows, compat):
-    """Synthetic-only interception of the exact two dashboard scan read shapes.
-
-    Call only in explicitly isolated fixture construction; no production flag,
-    middleware, routing, provider, or registry integration is shipped. Other
-    tables and nonproduction environments follow the existing repository path.
-    """
-    def rows(table_name, *, limit=None, before=None, newest_first=False, filters=None, ids=None):
-        if table_name == TABLE and filters == {"environment": "production"} and newest_first and limit is not None:
-            return compat.rows(environment="production", limit=limit, ids=ids, before=before)
-        return original_rows(table_name, limit=limit, before=before, newest_first=newest_first, filters=filters, ids=ids)
-    return rows

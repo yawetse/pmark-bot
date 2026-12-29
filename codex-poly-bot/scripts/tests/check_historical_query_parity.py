@@ -7,22 +7,25 @@ installed only in this fixture app and deliberately not in deployed routes.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 import json
 import os
 import sys
 import tempfile
+from uuid import uuid4
 
 from check_cold_tier_postgres import Standalone, fixture_insert, full_schema, query_projection, sql_line, typed
 from test_cold_scanner_tier import row, archive
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from historical_scanner_read_compat import HistoricalScannerReadCompat, HistoricalReadUnavailable, isolated_dashboard_rows, native_row, tier
+from historical_scanner_read_compat import HistoricalScannerReadCompat, HistoricalReadUnavailable, native_row, tier
 
 from fastapi.testclient import TestClient
 from app.main import AppSettings, create_app
 from app.domain import Environment
+from app.services.historical_dashboard_read import HistoricalDashboardBoundary, HistoricalDashboardUnavailable, HistoricalScannerReadGrant
 
 
 class FixtureSQL:
@@ -140,6 +143,11 @@ def stable(response):
     result=response.json();result.pop('generatedAt',None);return result
 
 
+def assert_unavailable(response):
+    assert response.status_code==503 and response.headers.get('Retry-After')=='5'
+    assert response.json()=={'detail':{'error_code':'historical_dashboard_unavailable','message':'Historical dashboard data is temporarily unavailable.'}}
+
+
 def verify_bounds():
     day=datetime(2000,1,1,tzinfo=UTC)
     raw=native_row(row(1,day.date(),'synthetic bound fixture'))
@@ -182,10 +190,55 @@ def verify():
         expected=[stable(client.get(path,params=params,headers=headers)) for path,params in cases]
         assert expected[0]['records'][0]['items'] and expected[1]['records'][0]['items']
         assert expected[2]['records'] and expected[3]['rowCount']==5 and expected[4]['rows'] and expected[5]['rowCount']==1
-        state.rows=isolated_dashboard_rows(original,compat)
+        # Install the new explicit production-shaped composition boundary only
+        # for this fixture app. No registry hook exists in the mixed read path.
+        state.rows=original
+        allowed_ids={r['id'] for r in sql.full}
+        linked_ids={i for step in state.rows(service.PIPELINE_STEPS_TABLE,filters={'environment':'production','run_id':'synthetic-run'}) for i in step['record_ids']}
+        flags={'deny_before':False,'revoke_after':False,'deny_finish':False,'session_revoke':False,'bad_scope_output':False,'provider_error':False,'bad_link_output':False,'wrong_grant_scope':False,'expired_grant':False,'catalog_revision_revoked':False}
+        trace=[];reader_calls=[];result_checks={}
+        auth=app.state.services.auth
+        catalog_revision='a'*64
+        def validate_scope(scope):
+            assert scope.subject=='fixture' and scope.environment is Environment.PRODUCTION and scope.dataset=='scanner_candidates'
+            if scope.purpose in {'pipeline-detail','scenario'}:
+                assert scope.run_id=='synthetic-run' and scope.record_ids and scope.record_ids<=linked_ids and scope.limit==1000
+            elif scope.purpose=='explorer':
+                assert scope.run_id is None and scope.record_ids is None and scope.limit<=500
+            else:raise AssertionError('unexpected fixture scope')
+        def issue(scope):
+            validate_scope(scope); trace.append((scope,'issue'))
+            if flags['deny_before']:return None
+            if flags['wrong_grant_scope']:scope=replace(scope,subject='synthetic wrong subject')
+            expires=datetime.now(UTC)+timedelta(seconds=-1 if flags['expired_grant'] else 45)
+            return HistoricalScannerReadGrant(scope,catalog_revision,str(uuid4()),expires)
+        def policy(grant,result_ids):
+            scope=grant.scope;trace.append((scope,result_ids));validate_scope(scope)
+            assert grant.catalog_revision==catalog_revision
+            if result_ids is not None:
+                assert result_ids<=allowed_ids and (scope.record_ids is None or result_ids<=scope.record_ids)
+                result_checks[scope]=result_checks.get(scope,0)+1
+                if flags['revoke_after'] or flags['catalog_revision_revoked'] or (flags['deny_finish'] and result_checks[scope]>=2):return False
+            return True
+        def private_page(grant):
+            scope=grant.scope;assert grant.catalog_revision==catalog_revision
+            reader_calls.append(scope)
+            if flags['provider_error']:raise RuntimeError('synthetic private object locator must not leak')
+            rows=compat.rows(environment=scope.environment.value,limit=scope.limit,ids=set(scope.record_ids) if scope.record_ids is not None else None)
+            if flags['session_revoke']:auth.allowed_usernames.remove('fixture')
+            if flags['bad_scope_output'] and rows:rows[0]={**rows[0],'environment':'development'}
+            if flags['bad_link_output'] and rows:rows[0]={**rows[0],'id':'synthetic-outside-linked-scope'}
+            return rows
+        boundary=HistoricalDashboardBoundary(issue=issue,revalidate=policy,read_page=private_page)
+        mixed=create_app(app.state.settings,services=app.state.services,historical_read_boundary=boundary)
+        client=TestClient(mixed,raise_server_exceptions=False)
         actual=[stable(client.get(path,params=params,headers=headers)) for path,params in cases]
         assert actual==expected
         post=stable(client.post('/api/data/query',json={'query':cases[4][1]['query']},headers=headers));assert post==expected[4]
+        scpost=stable(client.post('/api/scenario/analyze',json={'runId':'synthetic-run','stepKey':'scanner','prompt':'explain synthetic scan'},headers=headers));assert scpost==expected[2]
+        assert {scope.purpose for scope in reader_calls}=={'pipeline-detail','scenario','explorer'}
+        assert len({scope.request_id for scope in reader_calls})==len(reader_calls)
+        assert all(result_checks[scope]>=2 for scope in reader_calls)
         # Explicit global ordering, tie-breaking, cursor semantics, and cross-page duplicates.
         cursor=None; actual_ids=[]
         for _ in range(20):
@@ -196,7 +249,7 @@ def verify():
             actual_ids.extend(r['id'] for r in got);cursor=(got[-1]['created_at'],got[-1]['id'])
         assert len(actual_ids)==len(set(actual_ids))==len(sql.full)
         # Unauthorized requests never reach cold query or archive fetch. Nonprod stays on original state.
-        n=(len(sql.reads),len(sql.loads))
+        n=(len(sql.reads),len(sql.loads),len(reader_calls),len(trace))
         assert client.get('/api/operations/runs/synthetic-run',headers={'X-Environment':'production'}).status_code==401
         assert client.get('/api/data/query',headers={'Authorization':'Bearer invalid','X-Environment':'production'}).status_code==401
         forbidden=app.state.services.auth.create_session_token(username='not-allowlisted-fixture')
@@ -205,7 +258,9 @@ def verify():
         stable(client.get('/api/operations/runs/synthetic-run',params={'activity_stage':'scanned'},headers=headers))
         assert stable(client.get('/api/scenario/analyze',headers=headers))['records']==[]
         dev=stable(client.get('/api/data/query',params={'query':'select id from scanner_candidates limit 5'},headers={**headers,'X-Environment':'development'}));assert dev['rowCount']==1
-        assert n==(len(sql.reads),len(sql.loads))
+        assert client.get('/api/data/query',params={'query':'delete from scanner_candidates'},headers=headers).status_code==422
+        assert service.query_data(environment=Environment.PRODUCTION,query='select id from scanner_candidates limit 5')['rowCount']==0
+        assert n==(len(sql.reads),len(sql.loads),len(reader_calls),len(trace))
         # Corruption, missing immutable manifest, and overlapping payload changes are errors, never partial success.
         for flag in ('corrupt','missing_partition','conflict'):
             setattr(sql,flag,True)
@@ -215,10 +270,33 @@ def verify():
                 assert str(e)=='Historical scanner records unavailable'
             else:raise AssertionError('expected fail-closed archive read')
             failure=client.get('/api/data/query',params={'query':'select * from scanner_candidates limit 50'},headers=headers)
-            assert failure.status_code==500 and 'synthetic conflict' not in failure.text and 'parquet' not in failure.text
+            assert_unavailable(failure)
             for path,params in cases[:3]:
-                failed=client.get(path,params=params,headers=headers);assert failed.status_code==500 and 'synthetic' not in failed.text
+                failed=client.get(path,params=params,headers=headers);assert_unavailable(failed)
             setattr(sql,flag,False)
+        # Separately authorized raw scope is required even with a valid
+        # existing dashboard login; revoke during the read or before response.
+        for name in flags:
+            flags[name]=True
+            count=len(reader_calls)
+            failure=(client.get('/api/operations/runs/synthetic-run',headers=headers) if name=='bad_link_output' else client.get('/api/data/query',params={'query':'select * from scanner_candidates limit 5'},headers=headers))
+            assert_unavailable(failure)
+            if name in {'deny_before','wrong_grant_scope','expired_grant'}:assert len(reader_calls)==count
+            else:assert len(reader_calls)==count+1
+            if name=='session_revoke':auth.allowed_usernames.add('fixture')
+            flags[name]=False
+        # Repeated same-scope scanner reads in one request share one immutable
+        # page, with per-use and final authorization; no cross-request cache.
+        request=boundary.bind(subject='fixture',purpose='explorer',environment=Environment.PRODUCTION,session_current=lambda:True)
+        count=len(reader_calls)
+        first=request.explorer_rows(environment=Environment.PRODUCTION,limit=2)
+        first[0]['source_payload']['market']='synthetic mutation'
+        second=request.explorer_rows(environment=Environment.PRODUCTION,limit=2)
+        assert second[0]['source_payload']['market']!='synthetic mutation' and len(reader_calls)==count+1
+        request.finish()
+        try:request.explorer_rows(environment=Environment.PRODUCTION,limit=2)
+        except HistoricalDashboardUnavailable:pass
+        else:raise AssertionError('finished capability accepted use')
         # Existing environment scoping/limits and index-backed lookup are checked explicitly.
         plan=pg.execute("SET enable_seqscan=off;\nEXPLAIN SELECT id FROM scanner_history_archive.scanner_candidates WHERE environment='production' ORDER BY created_at DESC,id DESC LIMIT 5;")
         assert 'fixture_compact_recency' in plan
@@ -227,7 +305,7 @@ def verify():
             try:compat.rows(**kwargs)
             except HistoricalReadUnavailable:pass
             else:raise AssertionError('invalid scope/limit was accepted')
-        return {'synthetic_only':True,'postgres':pg.version,'full_rows':len(sql.full),'cold_only_and_overlap_rows':len(sql.old),'matched_http_cases':len(cases)+1,'cursor_unique_rows':len(actual_ids),'auth_denials':3,'nonprod_archive_calls':0,'corruption_missing_conflict_denials':3,'prefetch_scope_bound_denials':prefetch_denials,'recency_index_plan':True,'production_wiring':False}
+        return {'synthetic_only':True,'postgres':pg.version,'full_rows':len(sql.full),'cold_only_and_overlap_rows':len(sql.old),'matched_http_cases':len(cases)+2,'cursor_unique_rows':len(actual_ids),'auth_denials':3,'nonprod_archive_calls':0,'corruption_missing_conflict_denials':3,'prefetch_scope_bound_denials':prefetch_denials,'recency_index_plan':True,'production_wiring':False,'explicit_boundary_injected':True,'private_authorization_and_revocation_denials':len(flags),'request_page_cache':True}
 
 if __name__=='__main__':
     print('HISTORICAL_QUERY_PARITY '+json.dumps(verify(),separators=(',',':')))
