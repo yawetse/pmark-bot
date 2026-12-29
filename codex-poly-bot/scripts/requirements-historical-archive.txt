@@ -1,0 +1,4 @@
+# Optional isolated operator tooling; intentionally not included in production ECS image.
+pyarrow>=16,<24
+psycopg[binary]>=3.2,<4
+boto3>=1.35,<2

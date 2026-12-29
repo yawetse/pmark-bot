@@ -1,0 +1,11 @@
+# Independent explicit private worker; no listener, not consumed by operational deploy.
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /reader
+COPY requirements-historical-reader.txt /reader/
+RUN python -m pip install --no-cache-dir -r requirements-historical-reader.txt \
+    && groupadd --gid 10001 reader \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin reader
+COPY private_historical_raw_protocol.py private_historical_raw_worker.py private_historical_raw_entry.py cold_scanner_tier.py historical_scanner_read_compat.py historical_archive_service.py read-scanner-linked-display.py read-scanner-history.py verify-scanner-archive.py archive-scanner-candidates.py archive-history.py /reader/
+USER 10001:10001
+ENTRYPOINT ["python", "/reader/private_historical_raw_entry.py"]

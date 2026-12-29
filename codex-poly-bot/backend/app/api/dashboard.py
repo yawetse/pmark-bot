@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import (
     APIRouter,
@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse
 
 from app.db import PersistenceUnavailableError, normalize_config_username
 from app.domain import Environment, FundingConfig, ModelProvider
+from app.services.historical_dashboard_read import HistoricalDashboardBoundary, HistoricalDashboardUnavailable, Purpose
 from app.services import (
     ActorContext,
     ConfigAuthorizationError,
@@ -55,9 +56,10 @@ class DashboardRequestContext:
     access: DashboardAccessResult
     actor: ActorContext
     environment: Environment
+    session_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
 
-def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
+def build_dashboard_router(settings: Any, services: Any, *, historical_read_boundary: HistoricalDashboardBoundary | None = None) -> APIRouter:
     """Build FastAPI routes for dashboard reads and mutations.
 
     REQ: REQ-UI-001, REQ-UI-004, REQ-UI-005, REQ-UI-008
@@ -86,11 +88,33 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
                 },
             )
         assert access.username is not None
+        ip = _client_ip(request)
+        def session_current() -> bool:
+            result = services.auth.authorize_request(token, environment=environment, ip_address=ip)
+            return result.authenticated and result.authorized and result.username == access.username
         return DashboardRequestContext(
             access=access,
-            actor=ActorContext(username=access.username, ip_address=_client_ip(request)),
+            actor=ActorContext(username=access.username, ip_address=ip),
             environment=environment,
+            session_current=session_current if historical_read_boundary is not None else None,
         )
+
+    def historical_read_call(context: DashboardRequestContext, purpose: Purpose,
+                             operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        # Only the explicitly listed HTTP historical dashboard routes use this.
+        # No environment flag, global registry replacement or worker hook.
+        if historical_read_boundary is None or context.environment is not Environment.PRODUCTION:
+            return operation(*args, **kwargs)
+        if context.session_current is None or not context.access.authorized or not context.access.authenticated or context.access.username != context.actor.username:
+            raise HistoricalDashboardUnavailable()
+        bound = historical_read_boundary.bind(subject=context.actor.username, purpose=purpose,
+                                               environment=context.environment, session_current=context.session_current)
+        try:
+            result = operation(*args, **kwargs, historical_read=bound)
+            bound.finish()
+            return result
+        finally:
+            bound.abort()
 
     def require_mutation_context(
         request: Request,
@@ -670,7 +694,7 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
         """Run a safe read-only data explorer query."""
 
         try:
-            return services.runtime_status.query_data(
+            return historical_read_call(context, "explorer", services.runtime_status.query_data,
                 environment=context.environment,
                 query=query,
                 default_limit=limit,
@@ -690,7 +714,7 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
 
         payload = await request.json()
         try:
-            return services.runtime_status.query_data(
+            return historical_read_call(context, "explorer", services.runtime_status.query_data,
                 environment=context.environment,
                 query=str(payload.get("query") or "select * from market_data_pulls limit 25"),
                 default_limit=int(payload.get("limit", 100)),
@@ -820,7 +844,7 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
         REQ: REQ-UI-008, REQ-DAT-008, REQ-OBS-005
         """
 
-        payload = services.runtime_status.pipeline_run_detail(
+        payload = historical_read_call(context, "pipeline-detail", services.runtime_status.pipeline_run_detail,
             context.environment,
             run_id,
             activity_stage=activity_stage,
@@ -845,7 +869,7 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
         """Return a scenario walkthrough for the latest or selected tick."""
 
         config_snapshot = _current_config(context.environment, context.actor.username)
-        return services.runtime_status.scenario_analysis(
+        return historical_read_call(context, "scenario", services.runtime_status.scenario_analysis,
             environment=context.environment,
             config_payload=config_snapshot["settings"],
             run_id=run_id,
@@ -862,7 +886,7 @@ def build_dashboard_router(settings: Any, services: Any) -> APIRouter:
 
         payload = await request.json()
         config_snapshot = _current_config(context.environment, context.actor.username)
-        return services.runtime_status.scenario_analysis(
+        return historical_read_call(context, "scenario", services.runtime_status.scenario_analysis,
             environment=context.environment,
             config_payload=config_snapshot["settings"],
             run_id=payload.get("runId"),

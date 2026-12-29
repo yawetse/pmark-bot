@@ -26,6 +26,7 @@ from app.db import PersistenceUnavailableError, RepositoryRegistry
 from app.db.schema import SHARED_SCHEMA
 from app.domain import Environment, ModelProvider, Venue
 from app.services.config_service import DEFAULT_ALPACA_SYMBOL_UNIVERSE, DEFAULT_FUNDING_CONFIG
+from app.services.historical_dashboard_read import HistoricalDashboardRequest, HistoricalDashboardUnavailable
 from app.services.llm_service import SCORING_SYSTEM_PROMPT
 from app.services.tick_summary_service import (
     DEFAULT_TICK_SUMMARY_CACHE_SECONDS,
@@ -1723,13 +1724,17 @@ class RuntimeStatusService:
         environment: Environment,
         query: str,
         default_limit: int = 100,
+        historical_read: HistoricalDashboardRequest | None = None,
     ) -> dict[str, Any]:
         """Run a restricted read-only SQL-like query against dashboard datasets."""
 
         parsed = _parse_explorer_query(query)
         dataset_id = parsed["dataset"]
         limit = min(max(1, int(parsed["limit"] or default_limit)), DASHBOARD_DATA_EXPLORER_ROW_LIMIT)
-        rows = self._explorer_rows_for_query(environment, parsed, row_limit=limit)
+        rows = self._explorer_rows_for_query(
+            environment, parsed, row_limit=limit,
+            **({"historical_read": historical_read} if historical_read is not None else {}),
+        )
         filtered_rows = [
             row
             for row in rows
@@ -1798,6 +1803,7 @@ class RuntimeStatusService:
         step_key: str | None = None,
         prompt: str | None = None,
         config_overrides: list[dict[str, Any]] | None = None,
+        historical_read: HistoricalDashboardRequest | None = None,
     ) -> dict[str, Any]:
         """Explain a tick step-by-step and suggest safe next tests."""
 
@@ -1805,7 +1811,10 @@ class RuntimeStatusService:
         selected_run = next((run for run in runs if run["id"] == run_id), runs[0] if runs else None)
         hydrate_records = bool(run_id or step_key or prompt or config_overrides)
         detail = (
-            self.pipeline_run_detail(environment, selected_run["id"])
+            self.pipeline_run_detail(
+                environment, selected_run["id"],
+                **({"historical_read": historical_read} if historical_read is not None else {}),
+            )
             if selected_run and hydrate_records
             else None
         )
@@ -2615,6 +2624,7 @@ class RuntimeStatusService:
         run_id: str,
         *,
         activity_stage: str | None = None,
+        historical_read: HistoricalDashboardRequest | None = None,
     ) -> dict[str, Any] | None:
         """Return one pipeline run and full or activity-stage-scoped records."""
 
@@ -2653,6 +2663,7 @@ class RuntimeStatusService:
             environment=environment,
             record_ids=record_ids,
             tables=record_tables,
+            **({"historical_read": historical_read, "run_id": run_rows[0]["id"]} if historical_read is not None else {}),
         )
         records_by_id: dict[str, list[dict[str, Any]]] = {}
         for record in hydrated_records:
@@ -3864,6 +3875,8 @@ class RuntimeStatusService:
         environment: Environment,
         record_ids: list[str],
         tables: tuple[str, ...] | None = None,
+        historical_read: HistoricalDashboardRequest | None = None,
+        run_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if not record_ids:
             return []
@@ -3886,16 +3899,24 @@ class RuntimeStatusService:
         )
         records: list[dict[str, Any]] = []
         for table in selected_tables:
-            try:
-                rows = self.registry.state.rows(
-                    table,
+            if historical_read is not None and table == self.SCANNER_CANDIDATES_TABLE:
+                if run_id is None:
+                    raise HistoricalDashboardUnavailable()
+                rows = historical_read.pipeline_rows(
+                    environment=environment, run_id=run_id, record_ids=wanted,
                     limit=DASHBOARD_PIPELINE_RECORD_ROW_LIMIT,
-                    newest_first=True,
-                    filters={"environment": environment.value},
-                    ids=wanted,
                 )
-            except PersistenceUnavailableError:
-                continue
+            else:
+                try:
+                    rows = self.registry.state.rows(
+                        table,
+                        limit=DASHBOARD_PIPELINE_RECORD_ROW_LIMIT,
+                        newest_first=True,
+                        filters={"environment": environment.value},
+                        ids=wanted,
+                    )
+                except PersistenceUnavailableError:
+                    continue
             for row in rows:
                 if row.get("id") in wanted and row.get("environment", environment.value) == environment.value:
                     records.append(
@@ -4039,11 +4060,16 @@ class RuntimeStatusService:
         dataset_id: str,
         *,
         limit: int = DASHBOARD_DATA_EXPLORER_ROW_LIMIT,
+        historical_read: HistoricalDashboardRequest | None = None,
     ) -> list[dict[str, Any]]:
         metadata = DATA_EXPLORER_DATASETS.get(dataset_id)
         if metadata is None:
             raise ValueError(f"unsupported dataset: {dataset_id}")
         bounded_limit = min(max(1, int(limit)), DASHBOARD_DATA_EXPLORER_ROW_LIMIT)
+        if historical_read is not None and dataset_id == "scanner_candidates":
+            rows = historical_read.explorer_rows(environment=environment, limit=bounded_limit)
+            rows.sort(key=_row_datetime_sort_key, reverse=True)
+            return rows
         try:
             rows = [
                 row
@@ -4077,12 +4103,16 @@ class RuntimeStatusService:
         parsed: dict[str, Any],
         *,
         row_limit: int = DASHBOARD_DATA_EXPLORER_ROW_LIMIT,
+        historical_read: HistoricalDashboardRequest | None = None,
     ) -> list[dict[str, Any]]:
         dataset_id = str(parsed["dataset"])
         base_alias = str(parsed.get("alias") or dataset_id)
         rows = [
             _explorer_row_payload(row)
-            for row in self._data_explorer_rows(environment, dataset_id, limit=row_limit)
+            for row in self._data_explorer_rows(
+                environment, dataset_id, limit=row_limit,
+                **({"historical_read": historical_read} if historical_read is not None else {}),
+            )
         ]
         joins = parsed.get("joins", [])
         if not joins:
@@ -4097,6 +4127,7 @@ class RuntimeStatusService:
                     environment,
                     str(join["dataset"]),
                     limit=row_limit,
+                    **({"historical_read": historical_read} if historical_read is not None else {}),
                 )
             ]
             next_rows: list[dict[str, Any]] = []

@@ -1,3 +1,5 @@
+import Link from "next/link";
+import { historicalArchiveEnabled, listHistoryGroups } from "@/lib/server/historical-archive";
 import { redirect } from "next/navigation";
 
 import { ActivityView } from "@/components/dashboard/activity-view";
@@ -16,10 +18,14 @@ export default async function ActivityPage() {
     "operations/summary?include_runs=true",
     sessionCheck.session.username,
   );
+  const archiveVisible = historicalArchiveEnabled() && (await listHistoryGroups()).length > 0;
   return (
+    <>
+    {archiveVisible ? <Link prefetch={false} href="/dashboard/activity/archive">Archived scanner history</Link> : null}
     <ActivityView
       initialErrors={operations.ok ? [] : [operations.message]}
       summary={operations.ok ? operations.data : undefined}
     />
+    </>
   );
 }

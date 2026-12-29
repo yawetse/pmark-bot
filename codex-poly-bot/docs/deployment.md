@@ -9,7 +9,7 @@ REQ: REQ-DEP-002, REQ-DEP-003, REQ-DEP-004, REQ-DEP-005, REQ-DEP-006, REQ-DEP-01
 - Compute: ECS Fargate services for backend and frontend workloads.
 - Images: Amazon ECR repositories for backend and frontend containers.
 - Database: RDS Postgres.
-- Storage: S3 snapshot buckets with lifecycle retention.
+- Storage: S3 snapshot buckets with lifecycle retention. See [Historical archive (copy-only pilot)](historical-archive.md) for separate, explicitly authorized historical Parquet exports.
 - Secrets: AWS Secrets Manager paths scoped to `/codex-poly-bot/{environment}/...`.
 - Observability: CloudWatch log groups.
 - Notifications: Amazon SES email identity.

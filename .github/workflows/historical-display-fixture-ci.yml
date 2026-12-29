@@ -1,0 +1,179 @@
+name: Historical display fixture tests
+
+# This check is intentionally separate from deployment workflows. It executes
+# synthetic local fixture tests only, with no cloud access or credentials.
+# The separate package test uses the S3 SDK solely through its offline Stubber.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/historical-display-fixture-ci.yml'
+      - 'codex-poly-bot/scripts/**'
+      - 'codex-poly-bot/frontend/**'
+
+permissions:
+  contents: read
+
+jobs:
+  historical-display-fixture:
+    name: Synthetic historical display boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install only fixture test dependencies
+        run: python -m pip install pytest "pyarrow>=16,<24" "PyJWT[crypto]>=2.10,<3" "fastapi>=0.115,<1" "httpx>=0.27,<1"
+      - name: Run synthetic display boundary tests
+        run: python -m pytest codex-poly-bot/scripts/tests/test_scanner_display_staging_mock.py codex-poly-bot/scripts/tests/test_historical_archive_service.py codex-poly-bot/scripts/tests/test_historical_catalog_publisher.py -q
+
+
+  authenticated-display-stage:
+    name: Isolated authenticated HTTP and browser fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run internal-only synthetic integration
+        run: bash codex-poly-bot/scripts/tests/archive_http_stage/run_isolated_ci.sh
+      - name: Save synthetic screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: synthetic-historical-display-screenshots
+          path: codex-poly-bot/archive-http-stage-screenshots/*.png
+          retention-days: 1
+
+  independent-reader-package:
+    name: Independent reader image and SDK stub
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build and test nonpublishing reader package without network
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          READER_ARTIFACT_DIR: /tmp/historical-reader-package
+        run: bash codex-poly-bot/scripts/tests/check_historical_reader_package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: historical-reader-package-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: /tmp/historical-reader-package/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  actual-activity-archive:
+    name: Actual Activity archive pages with synthetic reader
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install frontend and synthetic fixture dependencies
+        run: |
+          cd codex-poly-bot/frontend
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          python -m pip install pytest "pyarrow>=16,<24" "PyJWT[crypto]>=2.10,<3" "fastapi>=0.115,<1" "httpx>=0.27,<1" uvicorn playwright
+          python -m playwright install --with-deps chromium
+      - name: Test actual page and dedicated TLS reader on loopback
+        run: python codex-poly-bot/scripts/tests/check_actual_history_dashboard.py /tmp/actual-history-screenshots
+      - uses: actions/upload-artifact@v7
+        with:
+          name: actual-history-dashboard-screenshots
+          path: /tmp/actual-history-screenshots/*.png
+          retention-days: 1
+
+  compact-postgres-tier:
+    name: PostgreSQL 18 compact archive tier and exact restoration
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build synthetic-only PostgreSQL fixture image
+        run: |
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}" -f codex-poly-bot/scripts/tests/Dockerfile.cold-tier-postgres -t compact-pg18-fixture codex-poly-bot
+      - name: Test compact archive copy and typed restore without network
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/tier-venv/bin/python compact-pg18-fixture -m unittest discover -s /fixture/scripts/tests -p test_cold_scanner_tier.py -v
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges compact-pg18-fixture
+      - name: Verify isolated archive rehearsal with synthetic inputs only
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges -e COLD_ARCHIVE_MODE=synthetic --entrypoint /opt/tier-venv/bin/python compact-pg18-fixture /fixture/scripts/tests/check_cold_tier_archive.py
+      - name: Save exact tested generic image without credentials or data
+        run: |
+          mkdir -p /tmp/compact-tier-package
+          docker save compact-pg18-fixture | gzip -1 > /tmp/compact-tier-package/tier.tar.gz
+          cd /tmp/compact-tier-package
+          sha256sum tier.tar.gz > tier.sha256
+          printf '%s\n' '${{ github.event.pull_request.head.sha }}' > tier.source-sha
+          docker image inspect compact-pg18-fixture --format '{{.Id}}' > tier.image-id
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compact-tier-package-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: /tmp/compact-tier-package/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  historical-query-parity:
+    name: Historical query compatibility through actual dashboard endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build synthetic-only query parity image
+        run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/tests/Dockerfile.historical-query-parity -t historical-query-parity-fixture codex-poly-bot
+      - name: Exercise real PostgreSQL and unchanged app read routes without network
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges historical-query-parity-fixture
+      - name: Verify private page planner and immutable publisher unit tests
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=192m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/parity-venv/bin/python historical-query-parity-fixture -m pytest /fixture/scripts/tests/test_private_historical_page.py -q -p no:cacheprovider
+      - name: Exercise real read-only MVCC and signed archive worker through app routes
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/parity-venv/bin/python historical-query-parity-fixture /fixture/scripts/tests/check_private_historical_page.py
+
+  private-historical-raw-worker:
+    name: Private raw archive signed grant and worker transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build independent nonpublishing private worker package
+        run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/Dockerfile.private-historical-raw-reader -t private-historical-raw-fixture codex-poly-bot/scripts
+      - name: Validate private signed transport with synthetic archive and SDK stub (network disabled)
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=192m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges \
+            -e PYTHONPATH=/reader:/reader/tests --mount type=bind,source="$PWD/codex-poly-bot/scripts/tests",target=/reader/tests,readonly \
+            --entrypoint python private-historical-raw-fixture /reader/tests/test_private_historical_raw_worker.py -v
+      - name: Confirm no default raw output or production activation
+        run: |
+          set +e
+          output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges private-historical-raw-fixture)
+          rc=$?
+          set -e
+          test "$rc" -ne 0
+          test -z "$output"
