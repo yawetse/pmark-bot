@@ -108,10 +108,29 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
       - name: Build synthetic-only PostgreSQL fixture image
         run: |
-          docker build -f codex-poly-bot/scripts/tests/Dockerfile.cold-tier-postgres -t compact-pg18-fixture codex-poly-bot
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}" -f codex-poly-bot/scripts/tests/Dockerfile.cold-tier-postgres -t compact-pg18-fixture codex-poly-bot
       - name: Test compact archive copy and typed restore without network
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/tier-venv/bin/python compact-pg18-fixture -m unittest discover -s /fixture/scripts/tests -p test_cold_scanner_tier.py -v
           docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges compact-pg18-fixture
+      - name: Verify isolated archive rehearsal with synthetic inputs only
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges -e COLD_ARCHIVE_MODE=synthetic --entrypoint /opt/tier-venv/bin/python compact-pg18-fixture /fixture/scripts/tests/check_cold_tier_archive.py
+      - name: Save exact tested generic image without credentials or data
+        run: |
+          mkdir -p /tmp/compact-tier-package
+          docker save compact-pg18-fixture | gzip -1 > /tmp/compact-tier-package/tier.tar.gz
+          cd /tmp/compact-tier-package
+          sha256sum tier.tar.gz > tier.sha256
+          printf '%s\n' '${{ github.event.pull_request.head.sha }}' > tier.source-sha
+          docker image inspect compact-pg18-fixture --format '{{.Id}}' > tier.image-id
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compact-tier-package-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: /tmp/compact-tier-package/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
