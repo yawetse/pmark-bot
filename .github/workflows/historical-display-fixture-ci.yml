@@ -99,3 +99,19 @@ jobs:
           name: actual-history-dashboard-screenshots
           path: /tmp/actual-history-screenshots/*.png
           retention-days: 1
+
+  compact-postgres-tier:
+    name: PostgreSQL 18 compact archive tier and exact restoration
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build synthetic-only PostgreSQL fixture image
+        run: |
+          docker build -f codex-poly-bot/scripts/tests/Dockerfile.cold-tier-postgres -t compact-pg18-fixture codex-poly-bot
+      - name: Test compact archive copy and typed restore without network
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/tier-venv/bin/python compact-pg18-fixture -m unittest discover -s /fixture/scripts/tests -p test_cold_scanner_tier.py -v
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges compact-pg18-fixture

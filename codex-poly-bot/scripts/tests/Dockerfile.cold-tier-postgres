@@ -1,0 +1,12 @@
+# Independent synthetic PostgreSQL client/server rehearsal. No operational app.
+FROM postgres@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/tier-venv \
+    && /opt/tier-venv/bin/python -m pip install --no-cache-dir 'pyarrow>=16,<24'
+WORKDIR /fixture
+COPY scripts/archive-history.py scripts/archive-scanner-candidates.py scripts/verify-scanner-archive.py scripts/cold_scanner_tier.py scripts/cold-scanner-tier-schema.sql /fixture/scripts/
+COPY scripts/tests/test_cold_scanner_tier.py scripts/tests/check_cold_tier_postgres.py /fixture/scripts/tests/
+ENV PG18_BIN=/usr/lib/postgresql/18/bin PYTHONDONTWRITEBYTECODE=1
+USER postgres
+ENTRYPOINT ["/opt/tier-venv/bin/python", "/fixture/scripts/tests/check_cold_tier_postgres.py"]
