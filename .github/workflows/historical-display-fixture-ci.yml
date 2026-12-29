@@ -148,3 +148,28 @@ jobs:
         run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/tests/Dockerfile.historical-query-parity -t historical-query-parity-fixture codex-poly-bot
       - name: Exercise real PostgreSQL and unchanged app read routes without network
         run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges historical-query-parity-fixture
+
+  private-historical-raw-worker:
+    name: Private raw archive signed grant and worker transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build independent nonpublishing private worker package
+        run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/Dockerfile.private-historical-raw-reader -t private-historical-raw-fixture codex-poly-bot/scripts
+      - name: Validate private signed transport with synthetic archive and SDK stub (network disabled)
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=192m --memory 2g --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges \
+            -e PYTHONPATH=/reader:/reader/tests --mount type=bind,source="$PWD/codex-poly-bot/scripts/tests",target=/reader/tests,readonly \
+            --entrypoint python private-historical-raw-fixture /reader/tests/test_private_historical_raw_worker.py -v
+      - name: Confirm no default raw output or production activation
+        run: |
+          set +e
+          output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges private-historical-raw-fixture)
+          rc=$?
+          set -e
+          test "$rc" -ne 0
+          test -z "$output"
