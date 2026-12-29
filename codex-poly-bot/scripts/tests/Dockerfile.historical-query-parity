@@ -1,0 +1,12 @@
+FROM postgres@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/parity-venv
+WORKDIR /fixture
+COPY backend /fixture/backend
+RUN /opt/parity-venv/bin/python -m pip install --no-cache-dir /fixture/backend 'pyarrow>=16,<24'
+COPY scripts/archive-history.py scripts/archive-scanner-candidates.py scripts/verify-scanner-archive.py scripts/cold_scanner_tier.py scripts/cold-scanner-tier-schema.sql scripts/historical_scanner_read_compat.py /fixture/scripts/
+COPY scripts/tests/test_cold_scanner_tier.py scripts/tests/check_cold_tier_postgres.py scripts/tests/check_historical_query_parity.py /fixture/scripts/tests/
+ENV PG18_BIN=/usr/lib/postgresql/18/bin PYTHONPATH=/fixture/backend PYTHONDONTWRITEBYTECODE=1 TZ=UTC AWS_EC2_METADATA_DISABLED=true
+USER postgres
+ENTRYPOINT ["/opt/parity-venv/bin/python", "/fixture/scripts/tests/check_historical_query_parity.py"]

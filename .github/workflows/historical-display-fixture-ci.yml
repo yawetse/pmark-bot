@@ -134,3 +134,17 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+
+  historical-query-parity:
+    name: Historical query compatibility through actual dashboard endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build synthetic-only query parity image
+        run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/tests/Dockerfile.historical-query-parity -t historical-query-parity-fixture codex-poly-bot
+      - name: Exercise real PostgreSQL and unchanged app read routes without network
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges historical-query-parity-fixture
