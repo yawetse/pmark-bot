@@ -99,11 +99,26 @@ def check(sql,root,pg,connect):
     boundary=HistoricalDashboardBoundary(issue=issue,revalidate=policy,read_page=adapter.read)
     mixed=create_app(app.state.settings,services=app.state.services,historical_read_boundary=boundary)
     client=TestClient(mixed,raise_server_exceptions=False)
-    actual=[stable(client.get(p,params=q,headers=headers)) for p,q in cases]
+    # The last explorer query selects exactly one newest record, which is
+    # hot-only (the two hot-only rows are newer than all archived rows).
+    # It must not mint a private cold grant or fetch storage. All six other
+    # GETs and both POSTs must exercise the actual signed worker.
+    actual=[]
+    for index,(p,q) in enumerate(cases):
+        before=len(issued),len(fetches)
+        actual.append(stable(client.get(p,params=q,headers=headers)))
+        if index==6:
+            assert (len(issued),len(fetches))==before, 'hot-only page touched private storage'
+        else:
+            assert len(issued)==before[0]+1 and len(fetches)>before[1], f'GET fixture {index} did not use one signed cold grant'
     assert actual==expected
+    before=len(issued),len(fetches)
     assert stable(client.post('/api/data/query',json={'query':cases[4][1]['query']},headers=headers))==expected[4]
+    assert len(issued)==before[0]+1 and len(fetches)>before[1]
+    before=len(issued),len(fetches)
     assert stable(client.post('/api/scenario/analyze',json={'runId':'synthetic-run','stepKey':'scanner','prompt':'synthetic'},headers=headers))==expected[2]
-    assert len(issued)==9 and len(set(issued))==len(issued) and fetches
+    assert len(issued)==before[0]+1 and len(fetches)>before[1]
+    assert len(issued)==8 and len(set(issued))==len(issued) and fetches
     assert publisher._load()=={}
     for gid in issued:
         try:catalog.lookup(gid)
@@ -151,7 +166,7 @@ def check(sql,root,pg,connect):
     else:raise AssertionError('grant overwrite accepted')
     publisher.revoke(p1['grant_id']);assert catalog.lookup(p2['grant_id'])==canonical(p2)
     publisher.revoke(p2['grant_id']);assert not publisher._load()
-    return dict(synthetic_only=True,postgres=pg.version,matched_http_cases=len(cases)+2,actual_mvcc=True,read_only_sql=True,signed_transport=True,private_plan_revoked=True,policy_and_storage_denials=len(flags),conflicting_overlap_denial=True,immutable_publication=True,production_wiring=False)
+    return dict(synthetic_only=True,postgres=pg.version,matched_http_cases=len(cases)+2,signed_cold_http_cases=8,hot_only_storage_bypass=True,actual_mvcc=True,read_only_sql=True,signed_transport=True,private_plan_revoked=True,policy_and_storage_denials=len(flags),conflicting_overlap_denial=True,immutable_publication=True,production_wiring=False)
 
 if __name__=='__main__':
     print('PRIVATE_SIGNED_HISTORICAL_PAGE '+json.dumps(verify(),separators=(',',':')))
