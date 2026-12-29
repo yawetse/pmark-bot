@@ -1,4 +1,5 @@
 """Synthetic consumer contract checks; never import or initialize the bot runtime."""
+import __future__
 import ast
 from datetime import datetime
 from decimal import Decimal
@@ -34,7 +35,10 @@ def existing_read_functions():
           "Environment": SimpleNamespace,
           "PersistenceUnavailableError": type("Unavailable", (Exception,), {}),
           "DASHBOARD_PIPELINE_RECORD_ROW_LIMIT": limit}
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec"), ns)
+    # Preserve the production module's postponed-annotation semantics when
+    # compiling extracted functions without its runtime imports.
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(RUNTIME), "exec",
+                 flags=__future__.annotations.compiler_flag, dont_inherit=True), ns)
     return ns
 
 
