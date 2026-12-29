@@ -148,6 +148,10 @@ jobs:
         run: docker build --platform linux/amd64 -f codex-poly-bot/scripts/tests/Dockerfile.historical-query-parity -t historical-query-parity-fixture codex-poly-bot
       - name: Exercise real PostgreSQL and unchanged app read routes without network
         run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges historical-query-parity-fixture
+      - name: Verify private page planner and immutable publisher unit tests
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=192m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/parity-venv/bin/python historical-query-parity-fixture -m pytest /fixture/scripts/tests/test_private_historical_page.py -q -p no:cacheprovider
+      - name: Exercise real read-only MVCC and signed archive worker through app routes
+        run: docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=768m --shm-size 256m --memory 2g --pids-limit 150 --cap-drop ALL --security-opt no-new-privileges --entrypoint /opt/parity-venv/bin/python historical-query-parity-fixture /fixture/scripts/tests/check_private_historical_page.py
 
   private-historical-raw-worker:
     name: Private raw archive signed grant and worker transport
